@@ -267,11 +267,43 @@ A candidate is published only when:
   within the configured translation and yaw bounds (with odometry, after moving each
   earlier result to the new scan time; see below);
 - the localizer subsequently reports acceptable fitness and stable tracking for
-  `--verification-samples` fresh diagnostic messages.
+  `--verification-samples` fresh diagnostic messages whose source stamps strictly
+  increase and are not older than the `/initialpose` that is being verified (a latched
+  sample from before that reset never confirms the pose).
 
 Failed saved poses fall through to global search. Weak, ambiguous, stale, inconsistent,
 timed-out, or unverified global candidates consume a bounded query attempt; after
 `--max-global-attempts`, the node publishes nothing and requests RViz input.
+
+Both `/initialpose` publications are one-shot, so `startup_initialization` waits until
+the localizer can actually take the pose: it needs a matched `/initialpose` subscriber
+(the localizer creates that subscription in `on_configure`, after the LIO front end
+already publishes scans) and `odom -> base` at the pose's own stamp, which is what the
+localizer composes `map -> odom` from. An accepted global candidate also needs the
+odometry of the scan it was searched from, so that it can be moved to that stamp; without
+it the candidate is held back instead of publishing coordinates from another instant.
+Until all of them are present it publishes nothing and keeps `saved_attempted` false, so
+the wait costs nothing; the wait is bounded by `initialpose_subscriber_timeout_sec`
+(default 30 s), after which the node asks for RViz input instead of publishing into an
+unmatched topic. A global candidate that arrives during that wait is kept with the age the
+search answered with and is re-checked for staleness before it is published.
+
+A global query is issued only once its service and the odometry it needs have arrived.
+Waiting for them spends no attempt, and one continuous wait has one deadline
+(`query_dependency_timeout_sec`, default 60 s) that is not refreshed per tick. The pose
+stamp is always a source stamp that describes the same instant as the pose: with odometry
+compensation on it is the newest scan (or the newest instant odometry covers) and the pose
+is moved to it; with it off a saved seed carries the newest scan stamp and an unused
+candidate carries the stamp of the scan it was searched from. The wall clock is never
+used, so the localizer does not drop the scans already in its queue. A
+`no_scan_received` answer means the search has not subscribed to the scan yet: that
+attempt is refunded once per such answer, and the retry is paced by
+`no_scan_query_retry_sec` (default 2 s) instead of one call per tick. The total dispatch
+count is never refunded, so `max_global_queries` still bounds the service load.
+
+启动验证只统计严格递增、晚于本次初始位姿且在 `diagnostic_timeout_sec`
+(默认 1 s) 内的诊断源戳. 拒绝零戳、未来戳、过期与重复样本, 在决策和保存位姿前再次判龄.
+发布新初始位姿后清除上一代验证证据; 验证到期先判失败, 不由迟到好样本追认通过.
 
 The terminal shows one line per step, for example:
 

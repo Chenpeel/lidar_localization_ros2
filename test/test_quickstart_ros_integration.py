@@ -59,6 +59,14 @@ def main():
                 "verification_samples:=2",
                 "-p",
                 "min_score_margin:=0.05",
+                # No odometry TF is published here, so the odom dependency of the
+                # /initialpose anchor must stay disabled rather than be faked.
+                "-p",
+                "enable_odom_motion_compensation:=false",
+                # The search answers no_scan_received until it has seen a scan; that
+                # retry is paced, so keep its interval short in this test.
+                "-p",
+                "no_scan_query_retry_sec:=0.05",
             ]
         )
         startup = MODULE.StartupInitializationNode()
@@ -70,8 +78,10 @@ def main():
         transient = QoSProfile(depth=1)
         transient.reliability = ReliabilityPolicy.RELIABLE
         transient.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        # Same reliability as the node's cloud subscription, which mirrors the
+        # RELIABLE LIO publisher of /cloud_registered_body.
         cloud_qos = QoSProfile(depth=1)
-        cloud_qos.reliability = ReliabilityPolicy.BEST_EFFORT
+        cloud_qos.reliability = ReliabilityPolicy.RELIABLE
 
         harness.create_service(
             Trigger,
@@ -102,7 +112,8 @@ def main():
         executor.add_node(startup)
         executor.add_node(harness)
         try:
-            # No odometry here: the startup node waits 2 s of scans for it first.
+            # Without odometry compensation the query gate waits for no odom TF;
+            # the two warmup scans just model the earliest scans of a cold start.
             warmup_cloud = PointCloud2()
             warmup_cloud.header.stamp.sec = 1
             for _ in range(3):
@@ -133,8 +144,11 @@ def main():
             pose.pose.pose.position.y = 5.1
             pose.pose.pose.orientation.w = 1.0
             pose_pub.publish(pose)
+            # 使用当前 ROS 时间内的新源戳, 不让过去的测试常量绕过诊断新鲜度检查.
             for expected in (1, 2):
-                diagnostics_pub.publish(_healthy_diagnostic())
+                diagnostics_pub.publish(
+                    _healthy_diagnostic(harness.get_clock().now().nanoseconds)
+                )
                 assert spin_until(
                     executor,
                     lambda: (
@@ -193,8 +207,12 @@ def _query_response(response, query_count):
     return response
 
 
-def _healthy_diagnostic():
+def _healthy_diagnostic(stamp_ns: int):
+    """保留诊断样本的整数纳秒源戳."""
     message = DiagnosticArray()
+    message.header.stamp.sec, message.header.stamp.nanosec = divmod(
+        stamp_ns, 1_000_000_000
+    )
     status = DiagnosticStatus()
     status.message = "ok"
     status.values = [KeyValue(key="fitness_score", value="0.4")]

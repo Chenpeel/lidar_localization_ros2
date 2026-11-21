@@ -357,6 +357,12 @@ class StartupParams:
     # the same pose, so they are not alternatives. A ratio of 0 disables the gate.
     max_registration_fitness_ratio: float = 0.5
     registration_alternative_min_separation_m: float = 5.0
+    # 定位订阅在 configure 时才建立; 一次性位姿必须等待订阅者与锚点, 避免空投.
+    initialpose_subscriber_timeout_sec: float = 30.0
+    # 依赖等待不计查询次数, 但必须有固定截止时间, 到期交人工处理.
+    query_dependency_timeout_sec: float = 60.0
+    # 搜索端尚无扫描时按此间隔重发, 避免每个 tick 调用一次服务.
+    no_scan_query_retry_sec: float = 2.0
 
 
 def validate_startup_params(params: StartupParams) -> str | None:
@@ -377,6 +383,9 @@ def validate_startup_params(params: StartupParams) -> str | None:
         params.registration_fitness_high_confidence_threshold,
         params.max_registration_fitness_ratio,
         params.registration_alternative_min_separation_m,
+        params.initialpose_subscriber_timeout_sec,
+        params.query_dependency_timeout_sec,
+        params.no_scan_query_retry_sec,
     )
     if not _finite(finite_values):
         return "startup thresholds must be finite"
@@ -386,6 +395,12 @@ def validate_startup_params(params: StartupParams) -> str | None:
         return "max_registration_fitness_ratio must be non-negative"
     if params.registration_alternative_min_separation_m < 0.0:
         return "registration_alternative_min_separation_m must be non-negative"
+    if params.initialpose_subscriber_timeout_sec <= 0.0:
+        return "initialpose_subscriber_timeout_sec must be positive"
+    if params.query_dependency_timeout_sec <= 0.0:
+        return "query_dependency_timeout_sec must be positive"
+    if params.no_scan_query_retry_sec <= 0.0:
+        return "no_scan_query_retry_sec must be positive"
     if not 0.0 <= params.min_candidate_score <= 1.0:
         return "min_candidate_score must be between 0 and 1"
     if params.min_score_margin < 0.0:
@@ -421,6 +436,24 @@ def validate_startup_params(params: StartupParams) -> str | None:
     return None
 
 
+def startup_diagnostic_is_fresh(
+    stamp_ns: int,
+    now_ns: int,
+    timeout_sec: float,
+    *,
+    previous_stamp_ns: int = 0,
+    initialpose_stamp_ns: int | None = None,
+) -> bool:
+    """只接受时效内、严格递增且晚于本次初始位姿的诊断源戳."""
+    floor_ns = max(previous_stamp_ns, initialpose_stamp_ns or 0)
+    return (
+        math.isfinite(timeout_sec)
+        and timeout_sec > 0.0
+        and stamp_ns > floor_ns
+        and 0 <= now_ns - stamp_ns <= timeout_sec * 1_000_000_000
+    )
+
+
 @dataclass(frozen=True)
 class OdomAnchor:
     """map -> odom implied by one G2 fix, so it can be moved to later scan times."""
@@ -447,6 +480,16 @@ class StartupState:
     consensus_scan_stamp_sec: float | None = None
     # Earlier fixes that had odometry, newest last.
     consensus_odom_anchors: tuple[OdomAnchor, ...] = ()
+    # 同一段依赖等待只记一次起点, 防止逐 tick 延长截止时间.
+    initialpose_wait_started_sec: float | None = None
+    # 保留候选编号、原始年龄与应答时刻, 发布前必须重新判龄.
+    queued_global_candidate_index: int | None = None
+    queued_global_candidate_age_sec: float | None = None
+    queued_global_candidate_at_sec: float | None = None
+    # 无扫描应答只退还一次尝试, 实际查询总数不退还.
+    query_retry_after_sec: float | None = None
+    # 一段连续查询依赖等待共用一个截止时间.
+    query_dependency_deadline_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -470,6 +513,16 @@ class StartupObservation:
     diagnostic_fresh: bool = False
     tracking_good: bool = False
     fitness: float | None = None
+    # 默认闭锁; Node 必须显式上报匹配订阅者与同刻锚点, 不伪造依赖已就绪.
+    initialpose_subscribers: int = 0
+    initialpose_anchor_ready: bool = False
+    # 服务或必要里程计未就绪时不消耗查询额度.
+    query_service_ready: bool = False
+    odom_covers_latest_scan: bool = False
+    latest_scan_stamp_sec: float | None = None
+    last_query_scan_stamp_sec: float | None = None
+    query_motion_since_answer: tuple[float, float, float] | None = None
+    query_deferred_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -488,7 +541,14 @@ def _operator(state: StartupState, reason: str) -> StartupDecision:
     )
 
 
-def _query(params: StartupParams, state: StartupState, now_sec: float, reason: str):
+def _query(
+    params: StartupParams, state: StartupState, obs: StartupObservation, reason: str
+):
+    if obs.query_in_flight:
+        return StartupDecision(ACTION_WAIT, "awaiting_global_query", state)
+    blocked = _query_dependency_blocked(params, state, obs)
+    if blocked is not None:
+        return blocked
     if state.global_attempts >= params.max_global_attempts:
         return _operator(state, "global_attempts_exhausted")
     if state.global_queries >= params.max_global_queries:
@@ -497,12 +557,179 @@ def _query(params: StartupParams, state: StartupState, now_sec: float, reason: s
         state,
         name=STATE_QUERYING_GLOBAL,
         source="global",
-        deadline_sec=now_sec + params.query_timeout_sec,
+        deadline_sec=obs.now_sec + params.query_timeout_sec,
         global_attempts=state.global_attempts + 1,
         global_queries=state.global_queries + 1,
         confirmation_samples=0,
+        query_retry_after_sec=None,
+        query_dependency_deadline_sec=None,
+        initialpose_wait_started_sec=None,
     )
     return StartupDecision(ACTION_QUERY_GLOBAL, reason, next_state)
+
+
+def _query_dependency_blocked(
+    params: StartupParams, state: StartupState, obs: StartupObservation
+) -> StartupDecision | None:
+    """按真实依赖有界等待, 不消耗未派发查询的额度或延长旧验证窗口."""
+    reason = None
+    if not obs.query_service_ready:
+        reason = "waiting_for_global_search"
+    elif not obs.odom_covers_latest_scan:
+        reason = "waiting_for_odometry_at_scan"
+    elif obs.last_query_scan_stamp_sec is not None and (
+        obs.latest_scan_stamp_sec is None
+        or obs.latest_scan_stamp_sec <= obs.last_query_scan_stamp_sec + 1.0e-9
+    ):
+        reason = "waiting_for_new_scan"
+    elif (
+        obs.last_query_scan_stamp_sec is not None
+        and obs.latest_scan_stamp_sec is not None
+        and not retry_sees_new_view(
+            params,
+            obs.latest_scan_stamp_sec - obs.last_query_scan_stamp_sec,
+            obs.query_motion_since_answer,
+        )
+    ):
+        reason = "waiting_for_new_view"
+    if reason is None:
+        return None
+    deadline = state.query_dependency_deadline_sec
+    if deadline is None:
+        deadline = obs.now_sec + params.query_dependency_timeout_sec
+    waiting = replace(
+        state,
+        query_dependency_deadline_sec=deadline,
+        initialpose_wait_started_sec=None,
+        # 下一 tick 重新检查依赖; 总等待上界仍由独立的依赖截止时间控制.
+        deadline_sec=obs.now_sec,
+    )
+    if state.name == STATE_VERIFYING:
+        # 旧验证已结束, 不得在等待下一次查询时继续累计旧位姿的诊断.
+        waiting = replace(
+            waiting, name=STATE_QUERYING_GLOBAL, confirmation_samples=0
+        )
+    if obs.now_sec > deadline:
+        return _operator(
+            replace(waiting, query_dependency_deadline_sec=None),
+            "query_dependency_missing",
+        )
+    return StartupDecision(ACTION_WAIT, reason, waiting)
+
+
+def _initialpose_publish_blocked(obs: StartupObservation) -> str | None:
+    """返回阻止一次性位姿发布的缺失依赖, 就绪时返回 None."""
+    if obs.initialpose_subscribers <= 0:
+        return "waiting_for_initialpose_subscriber"
+    if not obs.initialpose_anchor_ready:
+        return "waiting_for_initialpose_odometry"
+    return None
+
+
+def _wait_for_initialpose(
+    params: StartupParams,
+    state: StartupState,
+    obs: StartupObservation,
+    reason: str,
+    candidate_index: int | None = None,
+    candidate_age_sec: float | None = None,
+) -> StartupDecision:
+    """保留一次性发布机会和候选证据, 到期仍缺依赖则转人工."""
+    started = state.initialpose_wait_started_sec
+    if started is None:
+        started = obs.now_sec
+    waiting = replace(state, initialpose_wait_started_sec=started)
+    if state.queued_global_candidate_index is None and candidate_index is not None:
+        waiting = replace(
+            waiting,
+            queued_global_candidate_index=candidate_index,
+            queued_global_candidate_age_sec=candidate_age_sec,
+            queued_global_candidate_at_sec=obs.now_sec,
+        )
+    if obs.now_sec - started > params.initialpose_subscriber_timeout_sec:
+        missing = (
+            "initialpose_subscribers_missing"
+            if obs.initialpose_subscribers <= 0
+            else "initialpose_odometry_missing"
+        )
+        return _operator(
+            replace(
+                waiting,
+                initialpose_wait_started_sec=None,
+                queued_global_candidate_index=None,
+                queued_global_candidate_age_sec=None,
+                queued_global_candidate_at_sec=None,
+            ),
+            missing,
+        )
+    return StartupDecision(ACTION_WAIT, reason, waiting)
+
+
+def _publish_global(
+    params: StartupParams,
+    state: StartupState,
+    obs: StartupObservation,
+    reason: str,
+    candidate_index: int,
+) -> StartupDecision:
+    blocked = _initialpose_publish_blocked(obs)
+    if blocked is not None:
+        # 保留原候选与年龄, 等依赖到齐后重新判龄并按同刻里程计补偿.
+        return _wait_for_initialpose(
+            params,
+            state,
+            obs,
+            blocked,
+            candidate_index=candidate_index,
+            candidate_age_sec=obs.query_candidate_age_sec,
+        )
+    next_state = replace(
+        state,
+        name=STATE_VERIFYING,
+        source="global",
+        deadline_sec=obs.now_sec + params.verification_timeout_sec,
+        confirmation_samples=0,
+        initialpose_wait_started_sec=None,
+        queued_global_candidate_index=None,
+        queued_global_candidate_age_sec=None,
+        queued_global_candidate_at_sec=None,
+    )
+    return StartupDecision(ACTION_PUBLISH_GLOBAL, reason, next_state, candidate_index)
+
+
+def _publish_queued_global(
+    params: StartupParams, state: StartupState, obs: StartupObservation
+) -> StartupDecision:
+    """重新检查等待中的候选年龄, 禁止将旧候选当作新结果发布."""
+    age = state.queued_global_candidate_age_sec
+    answered_at = state.queued_global_candidate_at_sec
+    if age is not None and answered_at is not None:
+        age = age + max(0.0, obs.now_sec - answered_at)
+    if (
+        age is None
+        or not math.isfinite(age)
+        or age > params.max_candidate_age_sec
+    ):
+        # 候选已过期, 清除排队证据后重新申请有界查询.
+        return _query(
+            params,
+            replace(
+                state,
+                initialpose_wait_started_sec=None,
+                queued_global_candidate_index=None,
+                queued_global_candidate_age_sec=None,
+                queued_global_candidate_at_sec=None,
+            ),
+            obs,
+            "stale_candidate_retry",
+        )
+    return _publish_global(
+        params,
+        state,
+        obs,
+        "global_candidate_accepted",
+        state.queued_global_candidate_index,
+    )
 
 
 def _angle_error_rad(first: float, second: float) -> float:
@@ -541,6 +768,12 @@ _SEARCH_DETAIL = {
     "stale_candidate_retry": "the answer was too old; trying again",
     "global_verification_failed": "the found pose did not match the next scans; "
     "trying again",
+    "waiting_for_global_search": "the map search is still loading",
+    "waiting_for_odometry_at_scan": "waiting for odometry to reach the newest scan",
+    "waiting_for_new_scan": "waiting for a newer scan",
+    "waiting_for_new_view": "waiting for a new view",
+    "waiting_for_search_scan": "the map search has not received a scan yet",
+    "no_scan_retry": "the map search has not received a scan yet; trying again",
 }
 _OPERATOR_REASON = {
     "global_attempts_exhausted": "no unambiguous match was found",
@@ -551,7 +784,13 @@ _OPERATOR_REASON = {
     "global_verification_failed": "the found pose did not match the next scans",
     "saved_verification_failed": "the saved pose did not match the scans",
     "explicit_verification_failed": "the given pose did not match the scans",
+    "initialpose_subscribers_missing": "the localizer never subscribed to /initialpose",
+    "initialpose_odometry_missing": "odometry never covered the pose or its scan",
+    "query_dependency_missing": "the automatic search never became ready",
 }
+_INITIALPOSE_WAIT_REASON = frozenset(
+    {"waiting_for_initialpose_subscriber", "waiting_for_initialpose_odometry"}
+)
 _SOURCE = {
     "saved": "the saved pose",
     "global": "a map search",
@@ -578,6 +817,10 @@ def describe_startup(
         return (
             f"Checking the {found + ' ' if found else ''}pose against the next scans."
         )
+    # A global candidate can be held back by this wait too, so test the reason
+    # before the searching line instead of reporting a search that is not running.
+    if reason in _INITIALPOSE_WAIT_REASON:
+        return "Waiting for the localization node to take the initial pose."
     if state == STATE_QUERYING_GLOBAL:
         tries = f" (try {attempts} of {max_attempts})" if max_attempts else ""
         detail = _SEARCH_DETAIL.get(reason)
@@ -831,15 +1074,8 @@ def _refund_attempt_after_travel(
 def _publish_confirmed_fix(
     params: StartupParams, state: StartupState, obs: StartupObservation
 ) -> StartupDecision:
-    verifying = replace(
-        state,
-        name=STATE_VERIFYING,
-        source="global",
-        deadline_sec=obs.now_sec + params.verification_timeout_sec,
-        confirmation_samples=0,
-    )
-    return StartupDecision(
-        ACTION_PUBLISH_GLOBAL, "global_candidate_accepted", verifying
+    return _publish_global(
+        params, state, obs, "global_candidate_accepted", candidate_index=0
     )
 
 
@@ -913,6 +1149,9 @@ def decide_startup(
                 return StartupDecision(ACTION_ACTIVE, "manual_pose_verified", active)
         return StartupDecision(ACTION_NEEDS_OPERATOR, "manual_pose_required", state)
 
+    if state.queued_global_candidate_index is not None:
+        return _publish_queued_global(params, state, obs)
+
     if state.name == STATE_WAITING_FOR_SCAN:
         if not obs.scan_ready:
             return StartupDecision(ACTION_WAIT, "waiting_for_scan", state)
@@ -925,6 +1164,10 @@ def decide_startup(
                 confirmation_samples=0,
             )
             return StartupDecision(ACTION_WAIT, "verifying_explicit_pose", next_state)
+        # 一次性发布必须等定位订阅者和同刻锚点, 否则本轮机会会空耗.
+        blocked = _initialpose_publish_blocked(obs)
+        if blocked is not None:
+            return _wait_for_initialpose(params, state, obs, blocked)
         if obs.saved_pose_available and not state.saved_attempted:
             next_state = replace(
                 state,
@@ -933,20 +1176,45 @@ def decide_startup(
                 deadline_sec=obs.now_sec + params.verification_timeout_sec,
                 saved_attempted=True,
                 confirmation_samples=0,
+                initialpose_wait_started_sec=None,
             )
             return StartupDecision(
                 ACTION_PUBLISH_SAVED, "saved_pose_available", next_state
             )
         if obs.global_available:
-            return _query(params, state, obs.now_sec, "query_global_startup")
+            return _query(params, state, obs, "query_global_startup")
         return _operator(state, "no_safe_automatic_source")
 
     if state.name == STATE_QUERYING_GLOBAL:
         if obs.query_candidate_scores is None:
+            if (
+                obs.query_deferred_reason == "no_scan_received"
+                and state.query_retry_after_sec is None
+            ):
+                # 无扫描应答只退还一次尝试, 保留派发总数并按间隔重试.
+                deferred = replace(
+                    state,
+                    global_attempts=max(0, state.global_attempts - 1),
+                    query_retry_after_sec=obs.now_sec + params.no_scan_query_retry_sec,
+                )
+                return StartupDecision(
+                    ACTION_WAIT, "waiting_for_search_scan", deferred
+                )
+            if state.query_retry_after_sec is not None:
+                if obs.now_sec + 1.0e-9 < state.query_retry_after_sec:
+                    return StartupDecision(
+                        ACTION_WAIT, "waiting_for_search_scan", state
+                    )
+                return _query(
+                    params,
+                    replace(state, query_retry_after_sec=None),
+                    obs,
+                    "no_scan_retry",
+                )
             if state.deadline_sec is not None and obs.now_sec > state.deadline_sec:
                 if obs.query_in_flight:
                     return _operator(state, "global_query_timeout")
-                return _query(params, state, obs.now_sec, "query_timeout_retry")
+                return _query(params, state, obs, "query_timeout_retry")
             return StartupDecision(ACTION_WAIT, "awaiting_global_query", state)
         scores = obs.query_candidate_scores
         state = _refund_attempt_after_travel(params, state, obs)
@@ -968,7 +1236,7 @@ def decide_startup(
             or not math.isfinite(scores[0])
             or scores[0] < params.min_candidate_score
         ):
-            return _query(params, retry_state, obs.now_sec, "weak_candidate_retry")
+            return _query(params, retry_state, obs, "weak_candidate_retry")
         candidate_index = 0
         consensus_index = _stationary_consensus_candidate(params, state, obs)
         if consensus_index is not None:
@@ -1012,36 +1280,30 @@ def decide_startup(
             and math.isfinite(scores[1])
             and scores[0] - scores[1] < params.min_score_margin
         ):
-            return _query(params, retry_state, obs.now_sec, "ambiguous_candidate_retry")
+            return _query(params, retry_state, obs, "ambiguous_candidate_retry")
         if not high_confidence and registration_ambiguous(
             params,
             obs.query_top_registration_fitness,
             obs.query_alternative_registration_fitness,
         ):
             return _query(
-                params, retry_state, obs.now_sec, "ambiguous_registration_retry"
+                params, retry_state, obs, "ambiguous_registration_retry"
             )
         if (
             obs.query_candidate_age_sec is None
             or not math.isfinite(obs.query_candidate_age_sec)
             or obs.query_candidate_age_sec > params.max_candidate_age_sec
         ):
-            return _query(params, state, obs.now_sec, "stale_candidate_retry")
+            return _query(params, state, obs, "stale_candidate_retry")
         if obs.query_top_pose is None or obs.query_scan_stamp_sec is None:
-            return _query(params, state, obs.now_sec, "candidate_pose_or_stamp_missing")
+            return _query(params, state, obs, "candidate_pose_or_stamp_missing")
         if high_confidence:
-            next_state = replace(
+            return _publish_global(
+                params,
                 state,
-                name=STATE_VERIFYING,
-                source="global",
-                deadline_sec=obs.now_sec + params.verification_timeout_sec,
-                confirmation_samples=0,
-            )
-            return StartupDecision(
-                ACTION_PUBLISH_GLOBAL,
+                obs,
                 "global_registration_high_confidence",
-                next_state,
-                candidate_index=candidate_index,
+                candidate_index,
             )
         if odom_fix:
             agreeing = _odom_agreements(params, state, obs, gated_only=False)
@@ -1053,7 +1315,7 @@ def decide_startup(
                 if state.consensus_odom_anchors
                 else "global_consensus_primed"
             )
-            return _query(params, remembered, obs.now_sec, reason)
+            return _query(params, remembered, obs, reason)
         if state.consensus_samples == 0 or state.consensus_pose is None:
             primed = replace(
                 state,
@@ -1062,7 +1324,7 @@ def decide_startup(
                 consensus_scan_stamp_sec=obs.query_scan_stamp_sec,
             )
             if params.global_consensus_samples > 1:
-                return _query(params, primed, obs.now_sec, "global_consensus_primed")
+                return _query(params, primed, obs, "global_consensus_primed")
         else:
             if (
                 state.consensus_scan_stamp_sec is None
@@ -1079,7 +1341,7 @@ def decide_startup(
                     consensus_scan_stamp_sec=obs.query_scan_stamp_sec,
                 )
                 return _query(
-                    params, restarted, obs.now_sec, "global_consensus_mismatch_retry"
+                    params, restarted, obs, "global_consensus_mismatch_retry"
                 )
             agreed = replace(
                 state,
@@ -1088,21 +1350,23 @@ def decide_startup(
                 consensus_scan_stamp_sec=obs.query_scan_stamp_sec,
             )
             if agreed.consensus_samples < params.global_consensus_samples:
-                return _query(params, agreed, obs.now_sec, "global_consensus_pending")
+                return _query(params, agreed, obs, "global_consensus_pending")
             state = agreed
-        next_state = replace(
-            state,
-            name=STATE_VERIFYING,
-            source="global",
-            deadline_sec=obs.now_sec + params.verification_timeout_sec,
-            confirmation_samples=0,
-        )
-        return StartupDecision(
-            ACTION_PUBLISH_GLOBAL, "global_candidate_accepted", next_state,
-            candidate_index=candidate_index,
+        return _publish_global(
+            params, state, obs, "global_candidate_accepted", candidate_index
         )
 
     if state.name == STATE_VERIFYING:
+        # 先判截止时间, 到期后即使收到最后一个好样本也不能追认旧验证.
+        if state.deadline_sec is not None and obs.now_sec > state.deadline_sec:
+            if obs.global_available:
+                return _query(
+                    params, state, obs, f"{state.source}_verification_failed"
+                )
+            return _operator(
+                replace(state, confirmation_samples=0),
+                f"{state.source}_verification_failed",
+            )
         confirmations = state.confirmation_samples
         if obs.diagnostic_fresh:
             good = (
@@ -1118,12 +1382,6 @@ def decide_startup(
                 return StartupDecision(
                     ACTION_ACTIVE, f"{state.source}_pose_verified", active
                 )
-        if state.deadline_sec is not None and obs.now_sec > state.deadline_sec:
-            if obs.global_available:
-                return _query(
-                    params, state, obs.now_sec, f"{state.source}_verification_failed"
-                )
-            return _operator(state, f"{state.source}_verification_failed")
         return StartupDecision(ACTION_WAIT, "verifying_pose", state)
 
     return _operator(state, "invalid_state")

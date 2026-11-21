@@ -275,6 +275,12 @@ class TestStartupPolicy(unittest.TestCase):
             "scan_ready": True,
             "saved_pose_available": False,
             "global_available": True,
+            # The model refuses to publish /initialpose or to query without this
+            # live evidence; the node fills each one from its ROS interfaces.
+            "initialpose_subscribers": 1,
+            "initialpose_anchor_ready": True,
+            "query_service_ready": True,
+            "odom_covers_latest_scan": True,
         }
         values.update(overrides)
         return MODEL.StartupObservation(**values)
@@ -331,6 +337,353 @@ class TestStartupPolicy(unittest.TestCase):
         )
         decision = MODEL.decide_startup(self.params, decision.state, self.obs(9.0))
         self.assertEqual(decision.action, MODEL.ACTION_QUERY_GLOBAL)
+
+    def test_initialpose_publish_waits_for_a_matched_subscriber(self):
+        # The localizer creates its /initialpose subscription in on_configure, which
+        # runs after the LIO front end already publishes scans; a one-shot publish
+        # into an unmatched RELIABLE/VOLATILE topic is silently dropped.
+        decision = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, saved_pose_available=True, initialpose_subscribers=0),
+        )
+        self.assertEqual(decision.action, MODEL.ACTION_WAIT)
+        self.assertEqual(decision.reason, "waiting_for_initialpose_subscriber")
+        self.assertFalse(decision.state.saved_attempted)
+        self.assertEqual(decision.state.initialpose_wait_started_sec, 0.0)
+
+    def test_initialpose_publish_resumes_after_the_subscriber_arrives(self):
+        waiting = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, saved_pose_available=True, initialpose_subscribers=0),
+        )
+        decision = MODEL.decide_startup(
+            self.params, waiting.state, self.obs(1.0, saved_pose_available=True)
+        )
+        self.assertEqual(decision.action, MODEL.ACTION_PUBLISH_SAVED)
+        self.assertTrue(decision.state.saved_attempted)
+        self.assertIsNone(decision.state.initialpose_wait_started_sec)
+
+    def test_initialpose_anchor_is_required_only_where_the_node_reports_it(self):
+        # odom -> base at the pose stamp is what the localizer anchors map -> odom
+        # with; the node reports it ready where no odometry correction is used.
+        decision = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, saved_pose_available=True, initialpose_anchor_ready=False),
+        )
+        self.assertEqual(decision.action, MODEL.ACTION_WAIT)
+        self.assertEqual(decision.reason, "waiting_for_initialpose_odometry")
+        self.assertFalse(decision.state.saved_attempted)
+
+    def test_initialpose_wait_is_bounded_and_keeps_the_one_shot(self):
+        waiting = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, saved_pose_available=True, initialpose_subscribers=0),
+        )
+        for now in (1.0, 15.0):
+            waiting = MODEL.decide_startup(
+                self.params,
+                waiting.state,
+                self.obs(now, saved_pose_available=True, initialpose_subscribers=0),
+            )
+            self.assertEqual(waiting.action, MODEL.ACTION_WAIT)
+            # One continuous wait keeps one start: the deadline is not refreshed.
+            self.assertEqual(waiting.state.initialpose_wait_started_sec, 0.0)
+        missing = MODEL.decide_startup(
+            self.params,
+            waiting.state,
+            self.obs(31.0, saved_pose_available=True, initialpose_subscribers=0),
+        )
+        self.assertEqual(missing.action, MODEL.ACTION_NEEDS_OPERATOR)
+        self.assertEqual(missing.reason, "initialpose_subscribers_missing")
+        self.assertFalse(missing.state.saved_attempted)
+
+    def _high_confidence_params(self, **overrides):
+        values = {
+            "verification_samples": 2,
+            "registration_fitness_high_confidence_threshold": 0.5,
+        }
+        values.update(overrides)
+        return MODEL.StartupParams(**values)
+
+    def _high_confidence_answer(self, now, **overrides):
+        return self.obs(
+            now,
+            query_candidate_scores=(0.9685, 0.9684),
+            query_candidate_age_sec=0.2,
+            query_top_pose=(-86.0, -8.0, -1.4),
+            query_scan_stamp_sec=100.0,
+            query_top_registration_fitness=0.19,
+            **overrides,
+        )
+
+    def test_global_candidate_is_kept_while_initialpose_waits(self):
+        params = self._high_confidence_params()
+        start = MODEL.decide_startup(params, MODEL.StartupState(), self.obs(0.0))
+        queued = MODEL.decide_startup(
+            params,
+            start.state,
+            self._high_confidence_answer(1.0, initialpose_subscribers=0),
+        )
+        self.assertEqual(queued.action, MODEL.ACTION_WAIT)
+        self.assertEqual(queued.reason, "waiting_for_initialpose_subscriber")
+        self.assertEqual(queued.state.queued_global_candidate_index, 0)
+        self.assertEqual(queued.state.queued_global_candidate_age_sec, 0.2)
+        published = MODEL.decide_startup(
+            params, queued.state, self.obs(2.0, initialpose_subscribers=1)
+        )
+        self.assertEqual(published.action, MODEL.ACTION_PUBLISH_GLOBAL)
+        self.assertEqual(published.candidate_index, 0)
+        self.assertIsNone(published.state.queued_global_candidate_index)
+        self.assertEqual(published.state.name, MODEL.STATE_VERIFYING)
+
+    def test_held_back_candidate_is_searched_again_when_it_goes_stale(self):
+        params = self._high_confidence_params(max_candidate_age_sec=2.0)
+        start = MODEL.decide_startup(params, MODEL.StartupState(), self.obs(0.0))
+        queued = MODEL.decide_startup(
+            params,
+            start.state,
+            self._high_confidence_answer(1.0, initialpose_subscribers=0),
+        )
+        retried = MODEL.decide_startup(
+            params, queued.state, self.obs(4.0, initialpose_subscribers=1)
+        )
+        self.assertEqual(retried.action, MODEL.ACTION_QUERY_GLOBAL)
+        self.assertEqual(retried.reason, "stale_candidate_retry")
+        self.assertIsNone(retried.state.queued_global_candidate_index)
+
+    def test_missing_query_dependency_spends_no_attempt(self):
+        waiting = MODEL.decide_startup(
+            self.params, MODEL.StartupState(), self.obs(0.0, query_service_ready=False)
+        )
+        self.assertEqual(waiting.action, MODEL.ACTION_WAIT)
+        self.assertEqual(waiting.reason, "waiting_for_global_search")
+        self.assertEqual(waiting.state.global_attempts, 0)
+        self.assertEqual(waiting.state.global_queries, 0)
+
+    def test_odometry_and_a_new_view_also_gate_the_query(self):
+        behind = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, odom_covers_latest_scan=False),
+        )
+        self.assertEqual(behind.reason, "waiting_for_odometry_at_scan")
+        self.assertEqual(behind.state.global_attempts, 0)
+        same_scan = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(0.0, last_query_scan_stamp_sec=5.0, latest_scan_stamp_sec=5.0),
+        )
+        self.assertEqual(same_scan.reason, "waiting_for_new_scan")
+        self.assertEqual(same_scan.state.global_attempts, 0)
+        # The existing new-view retry policy still decides what a retry may see.
+        still = MODEL.decide_startup(
+            self.params,
+            MODEL.StartupState(),
+            self.obs(
+                0.0,
+                last_query_scan_stamp_sec=5.0,
+                latest_scan_stamp_sec=5.1,
+                query_motion_since_answer=(0.0, 0.0, 0.0),
+            ),
+        )
+        self.assertEqual(still.reason, "waiting_for_new_view")
+        self.assertEqual(still.state.global_attempts, 0)
+
+    def test_query_dependency_wait_is_bounded_and_not_refreshed(self):
+        params = MODEL.StartupParams(
+            verification_samples=2, query_dependency_timeout_sec=5.0
+        )
+        waiting = MODEL.decide_startup(
+            params, MODEL.StartupState(), self.obs(0.0, query_service_ready=False)
+        )
+        self.assertEqual(waiting.state.query_dependency_deadline_sec, 5.0)
+        waiting = MODEL.decide_startup(
+            params, waiting.state, self.obs(4.0, query_service_ready=False)
+        )
+        self.assertEqual(waiting.action, MODEL.ACTION_WAIT)
+        self.assertEqual(waiting.state.query_dependency_deadline_sec, 5.0)
+        missing = MODEL.decide_startup(
+            params, waiting.state, self.obs(6.0, query_service_ready=False)
+        )
+        self.assertEqual(missing.action, MODEL.ACTION_NEEDS_OPERATOR)
+        self.assertEqual(missing.reason, "query_dependency_missing")
+
+    def test_no_scan_answer_refunds_one_attempt_and_paces_the_retry(self):
+        params = MODEL.StartupParams(
+            verification_samples=2, no_scan_query_retry_sec=2.0
+        )
+        started = MODEL.decide_startup(params, MODEL.StartupState(), self.obs(0.0))
+        self.assertEqual(started.state.global_attempts, 1)
+        deferred = MODEL.decide_startup(
+            params,
+            started.state,
+            self.obs(1.0, query_deferred_reason="no_scan_received"),
+        )
+        self.assertEqual(deferred.action, MODEL.ACTION_WAIT)
+        self.assertEqual(deferred.reason, "waiting_for_search_scan")
+        self.assertEqual(deferred.state.global_attempts, 0)
+        # The dispatch count is never refunded: it is what bounds G2 load.
+        self.assertEqual(deferred.state.global_queries, 1)
+        self.assertEqual(deferred.state.query_retry_after_sec, 3.0)
+        held = MODEL.decide_startup(params, deferred.state, self.obs(2.0))
+        self.assertEqual(held.action, MODEL.ACTION_WAIT)
+        self.assertEqual(held.reason, "waiting_for_search_scan")
+        retried = MODEL.decide_startup(params, held.state, self.obs(3.0))
+        self.assertEqual(retried.action, MODEL.ACTION_QUERY_GLOBAL)
+        self.assertEqual(retried.state.global_attempts, 1)
+        self.assertEqual(retried.state.global_queries, 2)
+        self.assertIsNone(retried.state.query_retry_after_sec)
+
+    def test_verification_stops_counting_when_its_retry_is_blocked(self):
+        # The pose is abandoned once its verification window closes; a blocked
+        # retry must not leave VERIFYING counting later diagnostics to active.
+        verifying = MODEL.decide_startup(
+            self.params, MODEL.StartupState(), self.obs(0.0, saved_pose_available=True)
+        ).state
+        self.assertEqual(verifying.name, MODEL.STATE_VERIFYING)
+        blocked = MODEL.decide_startup(
+            self.params,
+            verifying,
+            self.obs(
+                21.0,
+                query_service_ready=False,
+                diagnostic_fresh=True,
+                tracking_good=True,
+                fitness=0.5,
+            ),
+        )
+        self.assertEqual(blocked.action, MODEL.ACTION_WAIT)
+        self.assertEqual(blocked.reason, "waiting_for_global_search")
+        self.assertEqual(blocked.state.name, MODEL.STATE_QUERYING_GLOBAL)
+        self.assertEqual(blocked.state.confirmation_samples, 0)
+        for now in (22.0, 23.0):
+            blocked = MODEL.decide_startup(
+                self.params,
+                blocked.state,
+                self.obs(
+                    now,
+                    query_service_ready=False,
+                    diagnostic_fresh=True,
+                    tracking_good=True,
+                    fitness=0.5,
+                ),
+            )
+            self.assertNotEqual(blocked.action, MODEL.ACTION_ACTIVE)
+        self.assertEqual(blocked.state.confirmation_samples, 0)
+        self.assertNotEqual(blocked.state.name, MODEL.STATE_ACTIVE)
+
+    def test_blocked_retry_is_re_evaluated_on_the_next_tick(self):
+        started = MODEL.decide_startup(self.params, MODEL.StartupState(), self.obs(0.0))
+        self.assertEqual(started.state.deadline_sec, 30.0)
+        # The query timed out while its service was gone: the retry is due now.
+        blocked = MODEL.decide_startup(
+            self.params, started.state, self.obs(31.0, query_service_ready=False)
+        )
+        self.assertEqual(blocked.action, MODEL.ACTION_WAIT)
+        self.assertEqual(blocked.state.deadline_sec, 31.0)
+        self.assertEqual(blocked.state.query_dependency_deadline_sec, 91.0)
+        # Each later tick re-checks the gate instead of parking on the old
+        # deadline, and the wait's own deadline is not refreshed.
+        waiting = MODEL.decide_startup(
+            self.params, blocked.state, self.obs(32.0, query_service_ready=False)
+        )
+        self.assertEqual(waiting.action, MODEL.ACTION_WAIT)
+        self.assertEqual(waiting.state.query_dependency_deadline_sec, 91.0)
+        resumed = MODEL.decide_startup(self.params, waiting.state, self.obs(33.0))
+        self.assertEqual(resumed.action, MODEL.ACTION_QUERY_GLOBAL)
+        self.assertEqual(resumed.state.global_attempts, 2)
+        self.assertEqual(resumed.state.global_queries, 2)
+        self.assertIsNone(resumed.state.query_dependency_deadline_sec)
+
+    def test_initialpose_wait_is_described_in_plain_words(self):
+        self.assertEqual(
+            MODEL.describe_startup(
+                MODEL.STATE_WAITING_FOR_SCAN, "waiting_for_initialpose_subscriber"
+            ),
+            "Waiting for the localization node to take the initial pose.",
+        )
+        # A held-back global candidate is in querying_global, but no search runs.
+        self.assertEqual(
+            MODEL.describe_startup(
+                MODEL.STATE_QUERYING_GLOBAL, "waiting_for_initialpose_odometry"
+            ),
+            "Waiting for the localization node to take the initial pose.",
+        )
+        self.assertIn(
+            "never subscribed to /initialpose",
+            MODEL.describe_startup(
+                MODEL.STATE_NEEDS_OPERATOR, "initialpose_subscribers_missing"
+            ),
+        )
+
+    def test_startup_diagnostic_requires_fresh_distinct_post_reset_stamp(self):
+        """零戳、重复、过期、未来和本次复位前的诊断均不能确认启动."""
+        now = 1_795_000_000_000_000_000
+        fresh = MODEL.startup_diagnostic_is_fresh
+        self.assertTrue(fresh(now - 1, now, 1.0))
+        self.assertTrue(fresh(now - 1_000_000_000, now, 1.0))
+        self.assertFalse(fresh(0, now, 1.0))
+        self.assertFalse(fresh(now + 1, now, 1.0))
+        self.assertFalse(fresh(now - 1_000_000_001, now, 1.0))
+        self.assertFalse(fresh(now, now, 0.0))
+        self.assertFalse(fresh(now, now, float("nan")))
+        self.assertFalse(fresh(now - 1, now, 1.0, previous_stamp_ns=now - 1))
+        self.assertFalse(fresh(now - 2, now, 1.0, previous_stamp_ns=now - 1))
+        self.assertFalse(fresh(now - 1, now, 1.0, initialpose_stamp_ns=now - 1))
+        self.assertTrue(fresh(now - 1, now, 1.0, initialpose_stamp_ns=now - 2))
+
+    def test_expired_verification_cannot_accept_its_last_good_sample(self):
+        """验证截止时间先于好样本计数, 不追认过期的初始化结果."""
+        state = MODEL.StartupState(
+            name=MODEL.STATE_VERIFYING,
+            source="saved",
+            deadline_sec=1.0,
+            confirmation_samples=self.params.verification_samples - 1,
+        )
+        decision = MODEL.decide_startup(
+            self.params,
+            state,
+            self.obs(
+                2.0,
+                global_available=False,
+                diagnostic_fresh=True,
+                tracking_good=True,
+                fitness=0.4,
+            ),
+        )
+        self.assertEqual(decision.action, MODEL.ACTION_NEEDS_OPERATOR)
+        self.assertEqual(decision.state.confirmation_samples, 0)
+
+    def test_dependency_bounds_must_be_positive(self):
+        self.assertIn(
+            "initialpose_subscriber_timeout_sec",
+            MODEL.validate_startup_params(
+                MODEL.StartupParams(initialpose_subscriber_timeout_sec=0.0)
+            ),
+        )
+        self.assertIn(
+            "query_dependency_timeout_sec",
+            MODEL.validate_startup_params(
+                MODEL.StartupParams(query_dependency_timeout_sec=0.0)
+            ),
+        )
+        self.assertIn(
+            "no_scan_query_retry_sec",
+            MODEL.validate_startup_params(
+                MODEL.StartupParams(no_scan_query_retry_sec=-1.0)
+            ),
+        )
+        # 0 would restore the per-tick service spin that this gate removed.
+        self.assertIn(
+            "no_scan_query_retry_sec",
+            MODEL.validate_startup_params(
+                MODEL.StartupParams(no_scan_query_retry_sec=0.0)
+            ),
+        )
 
     def test_ndt_distinctiveness_replaces_the_bbs_score_margin(self):
         # Go2 in the JEPLO capture room: BBS scores saturate (0.99 vs 0.98) but
