@@ -1,4 +1,7 @@
 #include "component_internal.hpp"
+
+#include <stdexcept>
+
 void PCLLocalization::declareImuPreintegrationParameters()
 {
   // Backend and input units.
@@ -157,6 +160,28 @@ void PCLLocalization::initializeParameters()
   get_parameter("base_frame_id", base_frame_id_);
   get_parameter("enable_map_odom_tf", enable_map_odom_tf_);
   get_parameter("publish_tf", publish_tf_);
+  get_parameter("enable_odom_tf_bridge", enable_odom_tf_bridge_);
+  get_parameter("odom_tf_bridge_frequency", odom_tf_bridge_frequency_);
+  get_parameter("odom_tf_bridge_source_timeout_sec", odom_tf_bridge_source_timeout_sec_);
+  if (enable_odom_tf_bridge_) {
+    if (!enable_map_odom_tf_ || !publish_tf_ ||
+      get_parameter("enable_timer_publishing").as_bool() ||
+      get_parameter("allow_runtime_map_switch").as_bool() ||
+      !std::isfinite(odom_tf_bridge_frequency_) || odom_tf_bridge_frequency_ < 1.0 ||
+      odom_tf_bridge_frequency_ > 100.0 ||
+      !std::isfinite(odom_tf_bridge_source_timeout_sec_) ||
+      odom_tf_bridge_source_timeout_sec_ <= 0.0 || odom_tf_bridge_source_timeout_sec_ > 1.0)
+    {
+      throw std::invalid_argument(
+              "TF-only bridge requires map-odom TF, publish_tf, no pose timer, "
+              "no runtime map switch, frequency in [1,100] Hz and source timeout in (0,1] s");
+    }
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    odom_tf_bridge_manager_.configure(
+      static_cast<std::int64_t>(odom_tf_bridge_source_timeout_sec_ * 1.0e9));
+    odom_tf_bridge_active_ = false;
+    last_map_odom_broadcast_stamp_ns_ = 0;
+  }
   get_parameter("use_odom_tf_prediction", use_odom_tf_prediction_);
   get_parameter(
     "constrain_odom_tf_prediction_to_planar",

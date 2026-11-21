@@ -37,6 +37,7 @@
 #include "builtin_interfaces/msg/time.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "lifecycle_msgs/msg/transition.hpp"
+#include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "rclcpp_lifecycle/lifecycle_publisher.hpp"
@@ -79,6 +80,7 @@
 #include "lidar_localization/pose_covariance_policy.hpp"
 #include "lidar_localization/pose_backend_selection_policy.hpp"
 #include "lidar_localization/pose_publish_policy.hpp"
+#include "lidar_localization/odom_tf_bridge_manager.hpp"
 #include "lidar_localization/point_field_read.hpp"
 #include "lidar_localization/prediction_state_policy.hpp"
 #include "lidar_localization/registration_backend_policy.hpp"
@@ -214,6 +216,13 @@ public:
     initial_pose_sub_;
   rclcpp::CallbackGroup::SharedPtr initial_pose_callback_group_;
   rclcpp::CallbackGroup::SharedPtr pose_publish_callback_group_;
+  // TF-only 桥接不读写配准状态, 使用独立回调组与短锁, 不等待 NDT 配准长锁.
+  rclcpp::CallbackGroup::SharedPtr odom_tf_bridge_callback_group_;
+  rclcpp::TimerBase::SharedPtr odom_tf_bridge_timer_;
+  std::mutex odom_tf_bridge_mutex_;
+  lidar_localization::OdomTfBridgeManager odom_tf_bridge_manager_;
+  bool odom_tf_bridge_active_{false};
+  std::int64_t last_map_odom_broadcast_stamp_ns_{0};
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
     pose_pub_;
   // Odom bridge (see republishFrozenMapToOdomTransform): the composed
@@ -517,6 +526,10 @@ public:
 
   double pose_publish_frequency_;
   bool enable_timer_publishing_{false};
+  // 与位姿定时发布互斥: 此功能只维护 TF, 不输出预测位姿或健康诊断.
+  bool enable_odom_tf_bridge_{false};
+  double odom_tf_bridge_frequency_{10.0};
+  double odom_tf_bridge_source_timeout_sec_{0.5};
 
   lidar_localization::ScanTimeRangeStatus latest_scan_time_status_{
     lidar_localization::ScanTimeRangeStatus::kNoTimeField};
@@ -563,6 +576,12 @@ public:
   // --- Per-scan admission and alignment pipeline ---
 
   void timerPublishPose();
+  void timerPublishOdomTf();
+  void cacheMapToOdomBridgeAnchor(const geometry_msgs::msg::TransformStamped & transform);
+  void resetMapToOdomBridge();
+  static lidar_localization::TfBridgeTransform tfBridgeTransform(
+    const geometry_msgs::msg::Transform & transform);
+  static std::int64_t tfBridgeStampNs(const builtin_interfaces::msg::Time & stamp);
   bool admitScanMessage(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg,
     double * scan_stamp_sec);

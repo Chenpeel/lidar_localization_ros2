@@ -115,6 +115,15 @@ void PCLLocalization::initializePubSub()
       "Pose publication timer uses a dedicated callback group");
   }
 
+  if (enable_odom_tf_bridge_) {
+    odom_tf_bridge_callback_group_ =
+      create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    odom_tf_bridge_timer_ = create_wall_timer(
+      lidar_localization::posePublishPeriodFromFrequencyHz(odom_tf_bridge_frequency_),
+      std::bind(&PCLLocalization::timerPublishOdomTf, this),
+      odom_tf_bridge_callback_group_);
+  }
+
   RCLCPP_INFO(get_logger(), "initializePubSub end");
 }
 
@@ -282,7 +291,8 @@ void PCLLocalization::initialPoseReceived(const geometry_msgs::msg::PoseWithCova
       get_logger(),
       "initial pose accepted before map is ready; scans will wait until map load completes");
   }
-  // An admitted reset supersedes the old track even if its TF is not available yet.
+  // 复位一经接纳即撤销旧代桥接, 新锚点建立前不得沿用旧地图关系.
+  resetMapToOdomBridge();
   has_last_good_map_to_odom_ = false;
   has_odom_tf_constraint_anchor_pose_ = false;
   odom_bridge_transform_history_.clear();

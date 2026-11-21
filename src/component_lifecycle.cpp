@@ -182,6 +182,11 @@ PCLLocalization::PCLLocalization(const rclcpp::NodeOptions & options)
   declare_parameter("covariance_roll_pitch_floor_std_deg", 1.5);
   declare_parameter("enable_timer_publishing", false);
   declare_parameter("pose_publish_frequency", 10.0);
+  rcl_interfaces::msg::ParameterDescriptor tf_bridge_descriptor;
+  tf_bridge_descriptor.read_only = true;
+  declare_parameter("enable_odom_tf_bridge", false, tf_bridge_descriptor);
+  declare_parameter("odom_tf_bridge_frequency", 10.0, tf_bridge_descriptor);
+  declare_parameter("odom_tf_bridge_source_timeout_sec", 0.5, tf_bridge_descriptor);
   declare_parameter(
     "path_max_poses", static_cast<int>(lidar_localization::kDefaultPathMaxPoses));
   declare_parameter("viz_downsample", false);
@@ -338,6 +343,14 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
 {
   RCLCPP_INFO(get_logger(), "Activating");
   auto state_lock = callback_state_coordinator_.lockState();
+  if (enable_odom_tf_bridge_) {
+    // 再激活也必须建立新接受锚点, 先隔离上一生命周期仍在配准的扫描结果.
+    callback_state_coordinator_.advanceInitialPoseGeneration();
+    has_last_good_map_to_odom_ = false;
+    has_odom_tf_constraint_anchor_pose_ = false;
+    odom_bridge_transform_history_.clear();
+    has_last_odom_bridge_source_advance_node_stamp_ = false;
+  }
 
   pose_pub_->on_activate();
   odom_bridge_pose_pub_->on_activate();
@@ -345,6 +358,12 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
   status_pub_->on_activate();
   reinitialization_request_pub_->on_activate();
   initial_map_pub_->on_activate();
+  {
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    odom_tf_bridge_active_ = true;
+    odom_tf_bridge_manager_.set_active(true);
+    last_map_odom_broadcast_stamp_ns_ = 0;
+  }
   const builtin_interfaces::msg::Time activation_stamp = now();
   publishReinitializationRequest(activation_stamp, ReinitializationRequestDecision{});
 
@@ -372,6 +391,9 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
 
   if (use_pcd_map_) {
     if (!loadMapFromPath(map_path_)) {
+      std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+      odom_tf_bridge_active_ = false;
+      odom_tf_bridge_manager_.set_active(false);
       return CallbackReturn::FAILURE;
     }
   }
@@ -394,6 +416,12 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
 CallbackReturn PCLLocalization::on_deactivate(const rclcpp_lifecycle::State &)
 {
   RCLCPP_INFO(get_logger(), "Deactivating");
+  {
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    odom_tf_bridge_active_ = false;
+    odom_tf_bridge_manager_.set_active(false);
+    last_map_odom_broadcast_stamp_ns_ = 0;
+  }
   auto state_lock = callback_state_coordinator_.lockState();
 
 #ifdef LIDAR_LOCALIZATION_HAVE_NAV2_BOND
@@ -434,13 +462,24 @@ CallbackReturn PCLLocalization::on_shutdown(const rclcpp_lifecycle::State & stat
 CallbackReturn PCLLocalization::on_error(const rclcpp_lifecycle::State & state)
 {
   RCLCPP_FATAL(get_logger(), "Error Processing from %s", state.label().c_str());
-
+  {
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    odom_tf_bridge_active_ = false;
+    odom_tf_bridge_manager_.set_active(false);
+    last_map_odom_broadcast_stamp_ns_ = 0;
+  }
   return CallbackReturn::SUCCESS;
 }
 
 void PCLLocalization::releaseRuntimeResources(bool leak_target_clouds_for_shutdown)
 {
   shutting_down_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    odom_tf_bridge_active_ = false;
+    odom_tf_bridge_manager_.set_active(false);
+    last_map_odom_broadcast_stamp_ns_ = 0;
+  }
   auto state_lock = callback_state_coordinator_.lockState();
 
 #ifdef LIDAR_LOCALIZATION_HAVE_NAV2_BOND
@@ -448,6 +487,8 @@ void PCLLocalization::releaseRuntimeResources(bool leak_target_clouds_for_shutdo
 #endif
 
   pose_publish_timer_.reset();
+  odom_tf_bridge_timer_.reset();
+  odom_tf_bridge_callback_group_.reset();
 
   initial_pose_sub_.reset();
   map_sub_.reset();

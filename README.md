@@ -34,7 +34,19 @@ you have them, and works standalone or as the localization source for Nav2.
   同时拒绝 `/map_switch` 与点云地图话题替换; 换图必须重新校验部署资产并重启.
 - 仅显式初始/重置位姿允许在按戳TF查询失败后使用时间偏差不超过0.5s的最新里程计TF;
   正常扫描仍要求按采样戳变换, 不通过改戳伪造新鲜证据.
-- 已完成ROS Humble的BUILD_TESTING=OFF构建, 相关回归源码已补充但未运行测试;
+- 新增独立TF-only桥接: `enable_odom_tf_bridge`默认false,
+  `odom_tf_bridge_frequency`默认10Hz(有效1..100),
+  `odom_tf_bridge_source_timeout_sec`默认0.5s(有效0..1, 不含0).
+  启用时必须设置 `enable_map_odom_tf=true`, `publish_tf=true`,
+  `allow_runtime_map_switch=false`, `enable_timer_publishing=false`.
+- 仅使用最后接受的地图锚点与严格前进的新鲜odom源戳维护map->odom, 不调用旧位姿定时器,
+  不外推、不盖now、不输出预测位姿/协方差/路径/配准诊断. 独立回调组只取得桥接短锁,
+  不等配准长锁; 较晚完成的扫描校正用于后续真实odom样本, 不回退已经发布的TF源戳.
+- 复位或生命周期退出撤销旧桥接锚点, 重新进入active也必须等新接受锚点;
+  未来/过期/零戳/重复/回退odom和无效刚体拒绝输出. 真实配准健康仍由下游按原始NDT证据判断.
+  相关Manager、组件与配置回归已编写, 未编译或执行测试. 本轮生产翻译单元语法检查通过,
+  不以此代替完整构建或实机TF/导航验收.
+- 既有基线曾完成ROS Humble的BUILD_TESTING=OFF构建; 本轮新增TF-only桥接只完成生产源码语法检查和无测试CMake配置, 尚未完整链接. 回归源码已补充但未运行测试;
   未执行公开数据集回放或实机验收, 不以构建通过代替定位精度与运动安全证据.
 
 ## Where to start

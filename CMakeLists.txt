@@ -67,6 +67,7 @@ add_library(lidar_localization_component SHARED
   src/component_prediction_state.cpp
   src/component_pose_backend.cpp
   src/component_pose_publisher.cpp
+  src/odom_tf_bridge_manager.cpp
   src/component_reinit_recovery.cpp
   src/component_diagnostics.cpp
   src/ndt_omp_instantiation.cpp
@@ -610,6 +611,14 @@ if(BUILD_TESTING)
     COMMAND test_bbs_branch_and_bound
   )
 
+  add_executable(test_odom_tf_bridge_component test/test_odom_tf_bridge_component.cpp)
+  # Release 构建也必须执行断言, 避免桥接边界检查被 NDEBUG 静默移除.
+  target_compile_options(test_odom_tf_bridge_component PRIVATE -UNDEBUG)
+  target_link_libraries(test_odom_tf_bridge_component
+    lidar_localization_component ${PCL_LIBRARIES} ${rclcpp_lifecycle_LIBRARIES})
+  add_test(NAME odom_tf_bridge_component COMMAND test_odom_tf_bridge_component)
+  set_tests_properties(odom_tf_bridge_component PROPERTIES TIMEOUT 30)
+
   add_executable(test_initial_pose_bridge_reset test/test_initial_pose_bridge_reset.cpp)
   target_link_libraries(test_initial_pose_bridge_reset
     lidar_localization_component ${PCL_LIBRARIES} ${rclcpp_lifecycle_LIBRARIES})
@@ -710,6 +719,13 @@ if(BUILD_TESTING)
   target_include_directories(test_soft_odom_correction_gate PRIVATE include)
   target_link_libraries(test_soft_odom_correction_gate Eigen3::Eigen)
   add_test(NAME soft_odom_correction_gate COMMAND test_soft_odom_correction_gate)
+
+  add_executable(test_odom_tf_bridge_manager
+    test/test_odom_tf_bridge_manager.cpp
+    src/odom_tf_bridge_manager.cpp)
+  target_include_directories(test_odom_tf_bridge_manager PRIVATE include)
+  target_compile_options(test_odom_tf_bridge_manager PRIVATE -UNDEBUG)
+  add_test(NAME odom_tf_bridge_manager COMMAND test_odom_tf_bridge_manager)
 
   add_executable(test_pose_publish_policy
     test/test_pose_publish_policy.cpp)

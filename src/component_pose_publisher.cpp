@@ -80,7 +80,98 @@ void PCLLocalization::broadcastTransform(
   if (!publish_tf_) {
     return;
   }
+  if (enable_odom_tf_bridge_ && transform.header.frame_id == global_frame_id_ &&
+    transform.child_frame_id == odom_frame_id_)
+  {
+    // 与独立定时器共用短锁和发布高水位, 避免较晚完成的旧扫描回退 TF.
+    std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+    const auto stamp_ns = tfBridgeStampNs(transform.header.stamp);
+    if (shutting_down_.load(std::memory_order_acquire) || !odom_tf_bridge_active_ ||
+      stamp_ns <= 0 || stamp_ns < last_map_odom_broadcast_stamp_ns_)
+    {
+      return;
+    }
+    broadcaster_.sendTransform(transform);
+    last_map_odom_broadcast_stamp_ns_ = stamp_ns;
+    return;
+  }
   broadcaster_.sendTransform(transform);
+}
+
+lidar_localization::TfBridgeTransform PCLLocalization::tfBridgeTransform(
+  const geometry_msgs::msg::Transform & transform)
+{
+  return {{transform.translation.x, transform.translation.y, transform.translation.z},
+    {transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w}};
+}
+
+std::int64_t PCLLocalization::tfBridgeStampNs(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<std::int64_t>(stamp.sec) * 1'000'000'000 + stamp.nanosec;
+}
+
+void PCLLocalization::cacheMapToOdomBridgeAnchor(
+  const geometry_msgs::msg::TransformStamped & transform)
+{
+  if (!enable_odom_tf_bridge_) {
+    return;
+  }
+  std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+  odom_tf_bridge_manager_.accept_anchor(
+    tfBridgeTransform(transform.transform), tfBridgeStampNs(transform.header.stamp));
+}
+
+void PCLLocalization::resetMapToOdomBridge()
+{
+  std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+  odom_tf_bridge_manager_.reset();
+  last_map_odom_broadcast_stamp_ns_ = 0;
+}
+
+void PCLLocalization::timerPublishOdomTf()
+{
+  // 不取得配准状态长锁; 生命周期查询不与桥接短锁嵌套, 避免锁序反转.
+  if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+    return;
+  }
+  std::lock_guard<std::mutex> bridge_lock(odom_tf_bridge_mutex_);
+  if (shutting_down_.load(std::memory_order_acquire) || !odom_tf_bridge_active_) {
+    return;
+  }
+  geometry_msgs::msg::TransformStamped odom;
+  try {
+    odom = tfbuffer_.lookupTransform(odom_frame_id_, base_frame_id_, tf2::TimePointZero);
+  } catch (const tf2::TransformException &) {
+    return;
+  }
+  if (!publish_tf_ || odom.header.frame_id != odom_frame_id_ ||
+    odom.child_frame_id != base_frame_id_)
+  {
+    return;
+  }
+  const auto odom_stamp_ns = tfBridgeStampNs(odom.header.stamp);
+  if (odom_stamp_ns <= last_map_odom_broadcast_stamp_ns_) {
+    return;
+  }
+  const auto sample = odom_tf_bridge_manager_.sample(
+    odom_stamp_ns, now().nanoseconds(), tfBridgeTransform(odom.transform));
+  if (!sample) {
+    return;
+  }
+  geometry_msgs::msg::TransformStamped output;
+  output.header.frame_id = global_frame_id_;
+  output.child_frame_id = odom_frame_id_;
+  output.header.stamp = odom.header.stamp;
+  output.transform.translation.x = sample->transform.translation[0];
+  output.transform.translation.y = sample->transform.translation[1];
+  output.transform.translation.z = sample->transform.translation[2];
+  output.transform.rotation.x = sample->transform.rotation[0];
+  output.transform.rotation.y = sample->transform.rotation[1];
+  output.transform.rotation.z = sample->transform.rotation[2];
+  output.transform.rotation.w = sample->transform.rotation[3];
+  // 只发布 map->odom, 不发预测位姿/协方差/诊断, 不更新最后可信锚点.
+  broadcaster_.sendTransform(output);
+  last_map_odom_broadcast_stamp_ns_ = sample->stamp_ns;
 }
 
 bool PCLLocalization::publishPoseTransform(
@@ -147,7 +238,6 @@ bool PCLLocalization::publishMapToOdomTransform(
       map_to_base_link_stamped,
       odom_to_base_link_msg,
       level_map_to_odom_);
-  broadcastTransform(map_to_odom);
   // Freeze this map -> odom offset so republishFrozenMapToOdomTransform can keep
   // it alive (re-stamped) through a dropout. Only called from accepted-match /
   // accepted-reset call sites (see publishPoseTransform's default and its one
@@ -155,6 +245,7 @@ bool PCLLocalization::publishMapToOdomTransform(
   if (freeze_as_last_good) {
     last_good_map_to_odom_ = map_to_odom;
     has_last_good_map_to_odom_ = true;
+    cacheMapToOdomBridgeAnchor(map_to_odom);
     geometry_msgs::msg::Pose anchor_pose;
     anchor_pose.position.x = map_to_base_link_stamped.transform.translation.x;
     anchor_pose.position.y = map_to_base_link_stamped.transform.translation.y;
@@ -165,6 +256,8 @@ bool PCLLocalization::publishMapToOdomTransform(
     odom_tf_constraint_anchor_pose_matrix_ = anchor_affine.matrix().cast<float>();
     has_odom_tf_constraint_anchor_pose_ = true;
   }
+  // 先接纳锚点再发布, 防止独立定时器在新校正发布后又发一次旧地图偏移.
+  broadcastTransform(map_to_odom);
   return true;
 }
 
