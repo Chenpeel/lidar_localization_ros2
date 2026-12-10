@@ -229,9 +229,12 @@ install(DIRECTORY
 # component is found (the top-level find_package above asks for Interpreter only).
 find_package(Python3 QUIET COMPONENTS Interpreter Development.Module)
 if(pybind11_FOUND AND Python3_Development.Module_FOUND)
+  find_package(Threads REQUIRED)
   pybind11_add_module(bbs_cpp src/bbs_pybind.cpp)
   target_include_directories(bbs_cpp PRIVATE include)
   target_compile_features(bbs_cpp PRIVATE cxx_std_17)
+  # bbs_parallel.hpp splits the yaw search across std::thread workers.
+  target_link_libraries(bbs_cpp PRIVATE Threads::Threads)
   install(TARGETS bbs_cpp
     LIBRARY DESTINATION lib/${PROJECT_NAME})
   set(BBS_CPP_BACKEND_BUILT TRUE)
@@ -609,6 +612,16 @@ if(BUILD_TESTING)
   add_test(
     NAME bbs_branch_and_bound
     COMMAND test_bbs_branch_and_bound
+  )
+
+  # 并行偏航分片用例: 只写源码, 本轮不构建不运行.
+  add_executable(test_bbs_parallel test/test_bbs_parallel.cpp)
+  target_include_directories(test_bbs_parallel PRIVATE include test)
+  target_compile_options(test_bbs_parallel PRIVATE -UNDEBUG)
+  target_link_libraries(test_bbs_parallel PRIVATE Threads::Threads)
+  add_test(
+    NAME bbs_parallel
+    COMMAND test_bbs_parallel
   )
 
   add_executable(test_odom_tf_bridge_component test/test_odom_tf_bridge_component.cpp)
